@@ -142,12 +142,72 @@ from x_transformers.attend import Attend, Intermediates
 
 3. 代码看起来清爽舒服，敏感肌也能用，但是我并没有看到他把部分算法用cuda重写了，所以快不快，我不清楚。
 
+# 案例3 chatglm-v2-6b的实现和falcon-7b的实现
+1. 在最新的chatglm-v2-6b的代码里面，和在falcon-7b的代码里面，他们都是基于torch.nn.functional.scaled_dot_product_attention函数来做提速的。
+2. scaled_dot_product_attention函数，是已经被集成在pytorch2.0中，所以可以直接用，也不需要做而外的操作，用起来非常简单。
 
+## chatglm-v2-6b代码
+
+```python
+    def forward(self, query_layer, key_layer, value_layer, attention_mask):
+        pytorch_major_version = int(torch.__version__.split('.')[0])
+        if pytorch_major_version >= 2:
+            query_layer, key_layer, value_layer = [k.permute(1, 2, 0, 3) for k in [query_layer, key_layer, value_layer]]
+            if attention_mask is None and query_layer.shape[2] == key_layer.shape[2]:
+                context_layer = torch.nn.functional.scaled_dot_product_attention(query_layer, key_layer, value_layer,
+                                                                                 is_causal=True)
+            else:
+                if attention_mask is not None:
+                    attention_mask = ~attention_mask
+                context_layer = torch.nn.functional.scaled_dot_product_attention(query_layer, key_layer, value_layer,
+                                                                                 attention_mask)
+            context_layer = context_layer.permute(2, 0, 1, 3)
+            new_context_layer_shape = context_layer.size()[:-2] + (self.hidden_size_per_partition,)
+            context_layer = context_layer.reshape(*new_context_layer_shape)
+        else:
+            # Raw attention scores
+
+            # [b, np, sq, sk]
+```
+
+## falcon-7b代码
+```python
+  if alibi is None:
+            query_layer_ = query_layer.reshape(batch_size, self.num_heads, -1, self.head_dim)
+            key_layer_ = key_layer.reshape(batch_size, self.num_kv, -1, self.head_dim)
+            value_layer_ = value_layer.reshape(batch_size, self.num_kv, -1, self.head_dim)
+
+            attn_output = F.scaled_dot_product_attention(
+                query_layer_, key_layer_, value_layer_, None, 0.0, is_causal=True
+            )
+
+            x = attn_output.view(batch_size, self.num_heads, q_length, self.head_dim)
+            x = x.permute(0, 2, 1, 3)
+            attn_output = x.reshape(batch_size, q_length, self.num_heads * self.head_dim)
+
+            output_tensor = self.dense(attn_output)
+
+            outputs = (output_tensor, present)
+            assert not output_attentions  # not supported.
+            return outputs
+        else:
+            attention_mask_float = (attention_mask * 1.0).masked_fill(attention_mask, -1e9).to(torch.bfloat16)
+            matmul_result = query_layer @ key_layer.transpose(-1, -2)
+
+            # change view to [batch_size, num_heads, q_length, kv_length]
+            attention_scores = matmul_result.view(batch_size, self.num_heads, q_length, kv_length)
+
+            # cast attention scores to fp32, compute scaled softmax and cast back to initial dtype - [batch_size, num_heads, q_length, kv_length]
+            input_dtype = attention_scores.dtype
+```
 
 # 参考链接:
 1. `xformers`包: [https://github.com/facebookresearch/xformers](https://github.com/facebookresearch/xformers) 
 2. 论文对应的GitHub: [https://github.com/HazyResearch/flash-attention](https://github.com/HazyResearch/flash-attention)
 3. `x-transformers`包: [https://github.com/lucidrains/x-transformers](https://github.com/lucidrains/x-transformers)
+4. `chatglm-v2-6b`模型代码:[https://huggingface.co/THUDM/chatglm2-6b/blob/main/modeling_chatglm.py](https://huggingface.co/THUDM/chatglm2-6b/blob/main/modeling_chatglm.py)
+5. `falcon-7b`模型代码: [https://huggingface.co/tiiuae/falcon-7b/blob/main/modelling_RW.py](https://huggingface.co/tiiuae/falcon-7b/blob/main/modelling_RW.py)
+6. pytorch的scaled_dot_product_attention对应的介绍: [https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html](https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
 # 更多
  我喜欢阅读`transformers`源码，如果对nlp和`transformers`包源码感兴趣，欢迎关注我～
